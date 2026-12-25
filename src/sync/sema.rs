@@ -41,8 +41,8 @@ impl Semaphore {
 
         // Is semaphore available?
         while self.value() == 0 {
-            // `push_front` ensures to wake up threads in a fifo manner
-            self.waiters.borrow_mut().push_front(thread::current());
+            // 从队首扫描时，同优先级的等待者按入队顺序唤醒。
+            self.waiters.borrow_mut().push_back(thread::current());
 
             // Block the current thread until it's awakened by an `up` operation
             thread::block();

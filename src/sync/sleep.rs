@@ -49,8 +49,8 @@ impl Lock for Sleep {
                 !Arc::ptr_eq(&current, &owner),
                 "Recursive sleep lock acquisition"
             );
-            // 将当前线程登记为等待者
-            self.shared.waiters.borrow_mut().push_front(current.clone()); // clone?
+            // 从队首扫描时，同优先级的等待者按入队顺序接手锁。
+            self.shared.waiters.borrow_mut().push_back(current.clone());
 
             // 登记该锁为当前线程正等待的锁
             *current.waiting_on.lock() = Some(Arc::downgrade(&self.shared));
