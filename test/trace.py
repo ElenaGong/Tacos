@@ -2,6 +2,7 @@
 
 import argparse
 from collections import defaultdict
+from itertools import groupby
 from pathlib import Path
 import subprocess
 
@@ -44,7 +45,7 @@ def parse(output, allow_wrap=False):
     assert output.count("TRACE_BEGIN ") == output.count("TRACE_END") == 1, output[-500:]
     lines = output.split("TRACE_BEGIN ")[1].split("TRACE_END")[0].splitlines()
     capacity, total, retained, lost = map(int, lines[0].split())
-    assert capacity == 1024 and total >= 0 and retained == min(total, capacity)
+    assert capacity == 2048 and total >= 0 and retained == min(total, capacity)
     assert total == retained + lost and retained == len(lines) - 1
     assert allow_wrap or lost == 0
     events = []
@@ -119,6 +120,19 @@ def check_switches(events):
     return switches
 
 
+def show_wait_simple(events):
+    """Fold consecutive switches for display, keeping the full trace for checks."""
+    names = {2: "exit", 3: "exec", 4: "wait", 8: "write"}
+    for switching, group in groupby(events, lambda row: row[0] == "SCHED_SWITCH"):
+        if switching:
+            rows = list(group)
+            print(f"  {len(rows)} switches, now running T{rows[-1][2]}")
+        else:
+            for kind, tid, nr, value in group:
+                field = "arg0" if kind == "SYS_ENTER" else "return"
+                print(f"  T{tid} {names[nr]} {field}={value}")
+
+
 def main(stage):
     if stage == "1a":
         build("test-trace")
@@ -140,9 +154,11 @@ def main(stage):
         for name in CASES:
             events = parse(run(name))
             check_user(name, events)
-            if stage == "1c" and name == "wait-simple":
+            if stage == "1c":
                 targets = {new for _, new in check_switches(events)}
                 assert {row[1] for row in events if row[0] == "SYS_ENTER"} <= targets
+            if name == "wait-simple":
+                show_wait_simple(events)
 
     if stage == "1c":
         for name in VM:

@@ -8,6 +8,8 @@ use crate::device::{plic, virtio};
 use crate::sbi;
 use crate::thread;
 use crate::thread::manager::Manager;
+#[cfg(feature = "trace")]
+use crate::trace::{Event, TRACE};
 use core::arch;
 
 use riscv::register::scause::{Exception::*, Interrupt::*, Trap::*};
@@ -66,11 +68,26 @@ pub extern "C" fn trap_handler(frame: &mut Frame) {
             unsafe { riscv::register::sstatus::set_sie() };
             // Increase sepc by 1 to skip ecall.
             frame.sepc += 4;
-            if let Some(proc) = thread::current().userproc.as_ref() {
+            let current = thread::current();
+            if let Some(proc) = current.userproc.as_ref() {
                 proc.user_sp
                     .store(frame.x[2], core::sync::atomic::Ordering::Relaxed);
             }
-            frame.x[10] = syscall::syscall_handler(id, args) as usize;
+            #[cfg(feature = "trace")]
+            let tid = current.id();
+            // exit 不会返回，进入分发前释放线程引用。
+            drop(current);
+
+            #[cfg(feature = "trace")]
+            TRACE.record(Event::SysEnter {
+                tid,
+                id,
+                arg: args[0],
+            });
+            let result = syscall::syscall_handler(id, args);
+            #[cfg(feature = "trace")]
+            TRACE.record(Event::SysExit { tid, id, result });
+            frame.x[10] = result as usize;
         }
 
         Interrupt(SupervisorTimer) => {

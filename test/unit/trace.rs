@@ -2,7 +2,7 @@ use alloc::string::String;
 
 use crate::mem::malloc::Heap;
 use crate::sbi::interrupt;
-use crate::trace::{Event, Recorder, Snapshot, TRACE};
+use crate::trace::{Event, Recorder, Snapshot, DEFAULT_CAPACITY};
 
 fn dump(snapshot: &Snapshot) -> String {
     let mut out = String::new();
@@ -55,17 +55,19 @@ fn wrap() {
     );
 
     // 多次绕回后，默认队列的堆占用应保持在启动时的水平。
-    TRACE.start();
+    // 使用独立记录器，避免真实的调度事件混入人工序列。
+    let recorder = Recorder::new(DEFAULT_CAPACITY);
+    recorder.start();
     let allocated = Heap::get().allocated();
     for n in 1..=4097 {
-        TRACE.record_with_clock(enter(n), || n);
+        recorder.record_with_clock(enter(n), || n);
     }
-    let snapshot = TRACE.stop();
+    let snapshot = recorder.stop();
     assert_eq!(Heap::get().allocated(), allocated);
     let text = dump(&snapshot);
-    assert!(text.starts_with("TRACE_BEGIN 1024 4097 1024 3073\n3074 3074 SYS_ENTER 7 11 3074\n"));
+    assert!(text.starts_with("TRACE_BEGIN 2048 4097 2048 2049\n2050 2050 SYS_ENTER 7 11 2050\n"));
     assert!(text.ends_with("4097 4097 SYS_ENTER 7 11 4097\nTRACE_END\n"));
-    assert_eq!(text.lines().count(), 1026);
+    assert_eq!(text.lines().count(), 2050);
 }
 
 fn lifecycle() {
@@ -109,9 +111,10 @@ fn interrupt_state() {
     });
     assert!(ticks.next().unwrap() <= ticks.next().unwrap());
 
-    // 走一次默认容量的全局记录器，同时检查相同时间的事件和负返回值。
-    TRACE.start();
-    TRACE.record_with_clock(
+    // 同时检查相同时间的事件和负返回值。
+    let recorder = Recorder::new(DEFAULT_CAPACITY);
+    recorder.start();
+    recorder.record_with_clock(
         Event::SysExit {
             tid: 7,
             id: 6,
@@ -119,11 +122,11 @@ fn interrupt_state() {
         },
         || 42,
     );
-    TRACE.record_with_clock(Event::Switch { prev: 7, next: 8 }, || 42);
-    let sample = TRACE.stop();
+    recorder.record_with_clock(Event::Switch { prev: 7, next: 8 }, || 42);
+    let sample = recorder.stop();
     assert_eq!(
         dump(&sample),
-        "TRACE_BEGIN 1024 2 2 0\n1 42 SYS_EXIT 7 6 -1\n2 42 SCHED_SWITCH 7 8\nTRACE_END\n"
+        "TRACE_BEGIN 2048 2 2 0\n1 42 SYS_EXIT 7 6 -1\n2 42 SCHED_SWITCH 7 8\nTRACE_END\n"
     );
     sample.dump(crate::sbi::console::stdout()).unwrap();
 }

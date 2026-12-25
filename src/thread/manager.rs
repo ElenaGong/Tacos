@@ -14,6 +14,8 @@ use crate::thread::{
     schedule, switch, wake_up, Builder, Mutex, Schedule, Scheduler, Status, TaskStruct, Thread,
     MAGIC, PRI_DEFAULT, PRI_MIN,
 };
+#[cfg(feature = "trace")]
+use crate::trace::{Event, TRACE};
 
 /* --------------------------------- MANAGER -------------------------------- */
 /// Global thread manager, contains a scheduler and a current thread.
@@ -124,6 +126,16 @@ impl Manager {
             assert_eq!(next.status(), Status::Ready);
             assert!(!next.overflow(), "Next thread has overflowed its stack.");
             next.set_status(Status::Running);
+
+            // 此时 current 仍指向旧线程。调度器选择继续运行时不会进入此分支。
+            #[cfg(feature = "trace")]
+            {
+                let prev = self.current.lock().id();
+                TRACE.record(Event::Switch {
+                    prev,
+                    next: next.id(),
+                });
+            }
 
             // Update the current thread to the next running thread
             let previous = mem::replace(self.current.lock().deref_mut(), next);

@@ -7,7 +7,8 @@ use core::fmt::{self, Write};
 use crate::sbi::timer;
 use crate::sync::{Intr, Lazy, Mutex};
 
-pub static TRACE: Lazy<Recorder> = Lazy::new(|| Recorder::new(1024));
+pub const DEFAULT_CAPACITY: usize = 2048;
+pub static TRACE: Lazy<Recorder> = Lazy::new(|| Recorder::new(DEFAULT_CAPACITY));
 
 pub enum Event {
     SysEnter {
