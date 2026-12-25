@@ -5,10 +5,15 @@ use alloc::sync::Arc;
 use crate::sync::Semaphore;
 
 mod schedule;
+#[cfg(feature = "test-trace-bench")]
+mod trace_bench;
 mod unit;
 pub mod user;
 
 pub fn main(sema: Arc<Semaphore>, _bootargs: &str) {
+    #[cfg(feature = "test-trace-bench")]
+    trace_bench::main(_bootargs);
+
     #[cfg(feature = "test-unit")]
     unit::main();
 

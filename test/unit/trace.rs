@@ -72,11 +72,11 @@ fn wrap() {
 
 fn lifecycle() {
     let recorder = Recorder::new(4);
-    recorder.record(enter(1));
+    recorder.record_with_clock(enter(1), || panic!("clock read before start"));
     recorder.start();
     recorder.record_with_clock(enter(2), || 30);
     let first = recorder.stop();
-    recorder.record(enter(3));
+    recorder.record_with_clock(enter(3), || panic!("clock read after stop"));
     let text = dump(&first);
     assert_eq!(
         text,

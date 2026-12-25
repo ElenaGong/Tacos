@@ -3,6 +3,7 @@
 
 use alloc::collections::VecDeque;
 use core::fmt::{self, Write};
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::sbi::timer;
 use crate::sync::{Intr, Lazy, Mutex};
@@ -29,6 +30,8 @@ pub enum Event {
 
 pub struct Recorder {
     capacity: usize,
+    // 关闭时跳过关中断和加锁。队列本身仍由 Intr 保护。
+    enabled: AtomicBool,
     // None 表示已停止。停止时把整个队列交给导出方，无需复制。
     active: Mutex<Option<Snapshot>, Intr>,
 }
@@ -44,6 +47,7 @@ impl Recorder {
         assert!(capacity > 0);
         Self {
             capacity,
+            enabled: AtomicBool::new(false),
             active: Mutex::new(None),
         }
     }
@@ -55,7 +59,12 @@ impl Recorder {
             entries: VecDeque::with_capacity(self.capacity),
         };
         // 在临界区外分配新队列和释放旧队列。
-        let previous = self.active.lock().replace(buffer);
+        let previous = {
+            let mut active = self.active.lock();
+            let previous = active.replace(buffer);
+            self.enabled.store(true, Ordering::Relaxed);
+            previous
+        };
         drop(previous);
     }
 
@@ -64,6 +73,9 @@ impl Recorder {
     }
 
     pub(crate) fn record_with_clock(&self, event: Event, clock: impl FnOnce() -> usize) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
         let mut active = self.active.lock();
         if let Some(buffer) = active.as_mut() {
             // 读时钟和写记录在同一临界区，防止抢占造成时间倒序。
@@ -77,11 +89,19 @@ impl Recorder {
     }
 
     pub fn stop(&self) -> Snapshot {
-        self.active.lock().take().expect("trace is not running")
+        let mut active = self.active.lock();
+        self.enabled.store(false, Ordering::Relaxed);
+        active.take().expect("trace is not running")
     }
 }
 
 impl Snapshot {
+    /// 队列预留的事件存储字节数，按元素实际布局计算。
+    #[cfg(feature = "test-trace-bench")]
+    pub fn buffer_bytes(&self) -> usize {
+        self.entries.capacity() * core::mem::size_of::<(usize, Event)>()
+    }
+
     /// 首行依次为容量、累计写入、当前保留和覆盖条数。
     pub fn dump(&self, out: &mut impl Write) -> fmt::Result {
         let retained = self.entries.len();

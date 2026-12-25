@@ -1,9 +1,13 @@
-"""Run from the repository root with an existing build/disk.img, e.g. python3 test/trace.py 1a."""
+"""Run 1a–1c with build/disk.img, or 1d with the benchmark image (see doc/trace-phase1.md)."""
 
 import argparse
 from collections import defaultdict
+import csv
 from itertools import groupby
 from pathlib import Path
+import re
+import shutil
+from statistics import median, quantiles
 import subprocess
 
 TARGET = Path("target/trace-check")
@@ -26,18 +30,23 @@ def build(features):
                     TARGET, "--features", features], check=True)
 
 
-def run(name):
+class KernelFailure(RuntimeError):
+    """The guest exited without completing the test."""
+
+
+def run(name, kernel=KERNEL, disk="build/disk.img"):
     print(f"Running {name}", flush=True)
     result = subprocess.run([
         "qemu-system-riscv64", "-machine", "virt", "-display", "none",
         "-serial", "stdio", "-monitor", "none", "-bios", "fw_jump.bin",
         "-global", "virtio-mmio.force-legacy=false",
-        "-drive", "file=build/disk.img,format=raw,if=none,id=disk,snapshot=on",
+        "-drive", f"file={disk},format=raw,if=none,id=disk,snapshot=on",
         "-device", "virtio-blk-device,drive=disk,bus=virtio-mmio-bus.0",
-        "-kernel", KERNEL, "-append", name,
+        "-kernel", kernel, "-append", name,
     ], stdout=subprocess.PIPE, text=True, timeout=60, check=True)
     output = result.stdout
-    assert output.rstrip().endswith("Goodbye, World!"), output[-1000:]
+    if not output.rstrip().endswith("Goodbye, World!"):
+        raise KernelFailure(output[-1000:])
     return output
 
 
@@ -133,6 +142,90 @@ def show_wait_simple(events):
                 print(f"  T{tid} {names[nr]} {field}={value}")
 
 
+def measure(name, group, kernel, disk):
+    output = run(f"{group} {name}", kernel, disk)
+    hz = int(re.search(r"Platform Timer Device.*?([0-9]+)Hz", output)[1])
+    ticks, = re.findall(rf"TRACE_BENCH {group} {name} (\d+)", output)
+    assert int(ticks) > 0 and hz > 0
+    total = retained = lost = dump = size = 0
+    if group == "C":
+        events = parse(output, allow_wrap=True)
+        check_switches(events)
+        header, = re.findall(r"TRACE_BEGIN (.*)", output)
+        _, total, retained, lost = map(int, header.split())
+        stats, = re.findall(r"TRACE_DUMP (\d+) (\d+)", output)
+        dump, size = map(int, stats)
+        assert dump > 0 and size > 0 and lost > 0
+        if name == "trace-close":
+            assert total >= 200001
+            assert any(row[0] == "SYS_EXIT" and row[2:] == (11, 0) for row in events)
+    else:
+        assert "TRACE_BEGIN" not in output and "TRACE_DUMP" not in output
+    return dict(workload=name, group=group, hz=hz, ticks=int(ticks), written=total,
+                retained=retained, lost=lost, buffer_bytes=size, dump_ticks=dump)
+
+
+def summarize(rows):
+    for name in dict.fromkeys(row["workload"] for row in rows):
+        print(name)
+        workload = [row for row in rows if row["workload"] == name]
+        times = {}
+        for group in "ABC":
+            ms = [1000 * r["ticks"] / r["hz"] for r in workload if r["group"] == group]
+            q1, times[group], q3 = quantiles(ms, n=4, method="inclusive")
+            print(f"  {group} {times[group]:.3f} ms [{q1:.3f}, {q3:.3f}]")
+        for a, b in ("BA", "CB", "CA"):
+            print(f"  {a}/{b} {times[a] / times[b] - 1:+.2%}")
+        captured = [r for r in workload if r["group"] == "C"]
+        dump_ms = median(1000 * r["dump_ticks"] / r["hz"] for r in captured)
+        written = median(r["written"] for r in captured)
+        lost = median(r["lost"] for r in captured)
+        print(f"  C written {written}, lost {lost}, dump {dump_ms:.3f} ms, "
+              f"buffer {captured[0]['buffer_bytes']} bytes")
+
+
+def benchmark(disk, rounds):
+    assert disk.is_file(), f"Missing {disk}. Build the benchmark disk first."
+    build("test-trace-bench")
+    baseline = TARGET / "bench-baseline"
+    shutil.copyfile(KERNEL, baseline)
+    build("test-trace-bench,trace")
+    traced = TARGET / "bench-traced"
+    shutil.copyfile(KERNEL, traced)
+    kernels = {"A": baseline, "B": traced, "C": traced}
+    path = TARGET / "trace-bench.csv"
+    rows = []
+    failures = path.with_suffix(".failures.log")
+    with path.open("w", newline="") as out, failures.open("w") as log:
+        fields = "round workload group hz ticks written retained lost buffer_bytes dump_ticks"
+        writer = csv.DictWriter(out, fieldnames=fields.split(), lineterminator="\n")
+        writer.writeheader()
+        for name in ("trace-close", "page-merge-mm"):
+            for i in range(rounds + 1):
+                order = "ABC" if i == 0 else ("ABC", "BCA", "CAB")[(i - 1) % 3]
+                # 某组内核异常退出时保留记录，整轮重测一次，避免只重测某一组。
+                for attempt in (1, 2):
+                    batch = []
+                    try:
+                        for group in order:
+                            sample = measure(name, group, kernels[group], disk)
+                            batch.append(dict(round=i, **sample))
+                    except KernelFailure as error:
+                        failure = f"{name} round {i} group {group} attempt {attempt}"
+                        print(failure, error, file=log, flush=True)
+                        if attempt == 2:
+                            raise
+                        print(f"{failure} failed. Repeating full round. See {failures}")
+                    else:
+                        break
+                writer.writerows(batch)
+                out.flush()
+                if i > 0:  # 第 0 轮预热，只保存原始数据。
+                    rows.extend(batch)
+    summarize(rows)
+    print(f"PASS 1d. Raw data: {path}")
+
+
 def main(stage):
     if stage == "1a":
         build("test-trace")
@@ -179,5 +272,14 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so Python checks the test assertions.")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["1a", "1b", "1c"], default="1a", nargs="?")
-    main(parser.parse_args().stage)
+    parser.add_argument("stage", choices=["1a", "1b", "1c", "1d"], default="1a", nargs="?")
+    parser.add_argument("--disk", type=Path, default=Path("target/trace-bench/disk/disk.img"),
+                        help="1d disk containing trace-close and page-merge-mm")
+    parser.add_argument("--rounds", type=int, default=9, help="1d measured rounds per workload")
+    args = parser.parse_args()
+    if args.stage == "1d":
+        if args.rounds < 3 or args.rounds % 3:
+            parser.error("--rounds must be a positive multiple of 3")
+        benchmark(args.disk, args.rounds)
+    else:
+        main(args.stage)

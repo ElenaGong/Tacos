@@ -32,6 +32,7 @@ test = []
 
 test-unit = ["test"]
 test-trace = ["test-unit", "trace"]
+test-trace-bench = ["test"]
 
 test-sync = ["test-unit"]
 test-sync-condvar = ["test-unit"]
