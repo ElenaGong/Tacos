@@ -18,6 +18,7 @@ panic = "abort"
 
 [features]
 debug = []
+trace = []
 
 shell = []
 
@@ -30,6 +31,7 @@ test = []
 # --------------------------------- UNIT TEST -------------------------------- #
 
 test-unit = ["test"]
+test-trace = ["test-unit", "trace"]
 
 test-sync = ["test-unit"]
 test-sync-condvar = ["test-unit"]

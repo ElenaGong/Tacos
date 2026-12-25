@@ -3,9 +3,14 @@ mod fs;
 mod malloc;
 mod sync;
 mod thread;
+#[cfg(feature = "test-trace")]
+mod trace;
 mod virtio;
 
 pub fn main() {
+    #[cfg(feature = "test-trace")]
+    trace::main();
+
     #[cfg(any(feature = "test-sync", feature = "test-sync-condvar"))]
     sync::condvar::main();
     #[cfg(any(feature = "test-sync", feature = "test-sync-sema_fifo"))]

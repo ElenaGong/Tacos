@@ -17,6 +17,8 @@ pub mod io;
 pub mod mem;
 pub mod sync;
 pub mod thread;
+#[cfg(feature = "trace")]
+pub mod trace;
 pub mod trap;
 pub mod userproc;
 
