@@ -340,16 +340,14 @@ impl UserProc {
             return -1;
         }
 
-        // 登记 Mapping（lazy）
-        let flag_r = match file.readable {
-            true => PTEFlags::R,
-            false => PTEFlags::empty(),
+        // Sv39 要求可写页同时可读。只调整映射权限，保留 fd 的访问模式。
+        let flags = if file.writable {
+            PTEFlags::U | PTEFlags::R | PTEFlags::W
+        } else if file.readable {
+            PTEFlags::U | PTEFlags::R
+        } else {
+            return -1;
         };
-        let flag_w = match file.writable {
-            true => PTEFlags::W,
-            false => PTEFlags::empty(),
-        };
-        let flags = flag_r | flag_w | PTEFlags::U;
         maps.insert(
             mapid,
             Mapping {
