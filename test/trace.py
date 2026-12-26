@@ -1,4 +1,4 @@
-"""Run 1a–1c with build/disk.img, or 1d with the benchmark image (see doc/trace-phase1.md)."""
+"""Run trace tests or capture a user program's serial log with build/disk.img."""
 
 import argparse
 from collections import defaultdict
@@ -9,6 +9,7 @@ import re
 import shutil
 from statistics import median, quantiles
 import subprocess
+import sys
 
 TARGET = Path("target/trace-check")
 KERNEL = TARGET / "riscv64gc-unknown-none-elf/release/tacos"
@@ -35,7 +36,7 @@ class KernelFailure(RuntimeError):
 
 
 def run(name, kernel=KERNEL, disk="build/disk.img"):
-    print(f"Running {name}", flush=True)
+    print(f"Running {name}", file=sys.stderr, flush=True)
     result = subprocess.run([
         "qemu-system-riscv64", "-machine", "virt", "-display", "none",
         "-serial", "stdio", "-monitor", "none", "-bios", "fw_jump.bin",
@@ -272,12 +273,20 @@ if __name__ == "__main__":
     if not __debug__:
         raise SystemExit("Run without -O so Python checks the test assertions.")
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("stage", choices=["1a", "1b", "1c", "1d"], default="1a", nargs="?")
+    parser.add_argument("stage", choices=["1a", "1b", "1c", "1d", "capture"], default="1a", nargs="?")
+    parser.add_argument("program", nargs="?", help="user program for capture, e.g. wait-simple")
     parser.add_argument("--disk", type=Path, default=Path("target/trace-bench/disk/disk.img"),
                         help="1d disk containing trace-close and page-merge-mm")
     parser.add_argument("--rounds", type=int, default=9, help="1d measured rounds per workload")
     args = parser.parse_args()
-    if args.stage == "1d":
+    if args.stage == "capture":
+        if not args.program:
+            parser.error("capture requires a program name")
+        build("test-user,trace")
+        sys.stdout.write(run(args.program))
+    elif args.program:
+        parser.error("program is only valid for capture")
+    elif args.stage == "1d":
         if args.rounds < 3 or args.rounds % 3:
             parser.error("--rounds must be a positive multiple of 3")
         benchmark(args.disk, args.rounds)
