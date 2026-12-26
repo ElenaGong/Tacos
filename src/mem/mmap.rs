@@ -2,6 +2,7 @@ use crate::userproc::OpenFile;
 use mem::PTEFlags;
 
 /// 缺页访问类型
+#[derive(Clone, Copy)]
 pub enum FaultAccess {
     Read,
     Write,

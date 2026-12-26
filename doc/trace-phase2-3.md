@@ -58,9 +58,9 @@ python3 scripts/trace_report.py < wait.log > wait.json
 
 在 [用户态缺页分支](../src/trap/pagefault.rs#L200) 记录一次处理结果。保留对 supervisor 异常的原有处理。成功时返回前记录，失败时在进程退出前记录。标记时间代表处理完成时刻。
 
-事件约定为 `PAGE_FAULT tid addr access result`。地址为原始故障地址，访问类型为 R、W、X。结果可用 MMAP、ELF、STACK、SWAP、INVALID、LOAD_FAILED。通过已有的 SPT 信息区分来源，避免再次查表。第一版只要求 MMAP 和失败路径可区分，其余来源可分步补齐。
+事件格式为 `seq ticks PAGE_FAULT tid addr access result`。地址保留页内偏移。R、W、X 分别表示读、写、取指。MMAP、ELF、STACK、SWAP 表示页面来源，INVALID、LOAD_FAILED 表示无效访问或加载失败。复用加载前的 SPT 快照，优先识别交换页。默认 JSON 的 `faults` 列出所有保留的缺页事件，终端摘要以十六进制显示地址。
 
-[用户缓冲区预加载](../src/mem/userbuf.rs#L190)也会调用页面加载函数。把事件放在用户缺页处理路径，可以避免将预加载计入硬件缺页。同步更新第一阶段的事件解析器，保留旧格式的回归覆盖。
+[用户缓冲区预加载](../src/mem/userbuf.rs#L190)也会调用页面加载函数。把事件放在用户缺页处理路径，可以避免将预加载计入硬件缺页。新增事件后，用 1D 的 C 组检查了两种负载，每条仍占 40 字节，2048 条共 80 KiB。
 
 ### 2C　把时间线分成两层
 
@@ -68,7 +68,26 @@ python3 scripts/trace_report.py < wait.log > wait.json
 
 - **CPU 轨**用相邻两次切换之间的区间表示谁在运行。单核只有一条 CPU 轨。起止边界缺失时不外推。
 - **线程轨**用区间表示系统调用，用瞬时标记表示缺页。wait 跨越调度切换时，父线程的调用区间保持连续。展开子线程可以同时看到运行情况。
-- 第一条保留记录为时间零点。所有轨道共用微秒单位。完整区间用 `ph=X`，CPU 区间带 `cat=cpu` 和 `args.tid`，缺页标记带 `ph=i` 和数值地址 `args.addr`。JSON 验收后还需在 Perfetto 中打开实测文件，检查分轨、时间和标签。
+- 第一条保留记录为时间零点。所有轨道共用微秒单位。完整区间用 `ph=X`，CPU 区间带 `cat=cpu` 和 `args.tid`，缺页标记带 `ph=i` 和数值地址 `args.addr`。时间线中的 PID 1、2 用于分组，线程轨的 TID 沿用内核编号。快照计数保存在 `metadata` 中。
+
+#### 在仓库根目录生成演示文件
+
+```sh
+mkdir -p target/trace-demo
+for name in wait-simple mmap-exit; do
+    base="target/trace-demo/$name"
+    python3 test/trace.py capture "$name" > "$base.log"
+    python3 scripts/trace_report.py --format text < "$base.log"
+    python3 scripts/trace_report.py --format timeline < "$base.log" > "$base.timeline.json"
+done
+```
+
+在 [Perfetto](https://ui.perfetto.dev/) 选择 **Open trace file**，打开一个 `*.timeline.json`。展开 TacOS CPU 和 TacOS threads。选中区间后按 F 放大。以下结果来自同一版内核的两次采集，每次运行的时间会变化。
+
+- 打开 `wait-simple`，选中父进程 T3 的 `wait`。这次等待持续 2351 μs，期间子进程 T4 完成三次 `write`。CPU 轨显示了切换过程，父进程最后得到返回值 81。
+- 打开 `mmap-exit`，找到 T4 的 `mmap`。它在 28.415 ms 返回。向右看，先有一次 ELF 读缺页，然后在 28.801 ms 出现 `PAGE_FAULT W MMAP 0x10000000`。两者相隔 386 μs，包含返回后执行的指令和缺页处理时间。
+
+已用 Perfetto Trace Processor v60.0 读回以上两份文件，以及 `mmap-read`、`wait-killed` 和 `pt-grow-stack`。逐条核对了 CPU 区间、系统调用和缺页标记的轨道、名称、起点与时长。
 
 ## 4. 第三阶段的设计边界
 
@@ -84,14 +103,14 @@ python3 scripts/trace_report.py < wait.log > wait.json
 
 ## 5. 测试入口
 
-在仓库根目录运行 `python3 test/trace_next.py baseline`。将最后一个参数换成下表中的阶段名。测试文件为 [trace_next.py](../test/trace_next.py)。目前应通过 baseline 和 2a。后续测试会在功能缺失时明确报错。
+在仓库根目录运行 `python3 test/trace_next.py baseline`。将最后一个参数换成下表中的阶段名。测试文件为 [trace_next.py](../test/trace_next.py)。目前应通过 baseline、2a、2b 和 2c。后续测试会在功能缺失时明确报错。
 
 | 参数 | 用例数 | 核心断言 |
 | --- | ---: | --- |
 | baseline | 3 | 真实 wait 返回 81、子进程无显式写回调用、长任务发生覆盖 |
 | 2a | 9 | 交错 wait、端点缺失、相同时间戳、时基检测与换算、空快照、调用号不匹配、覆盖提示和日志校验 |
-| 2b | 3 | mmap 首读、首写各触发一次目标页缺页，非法写入对应失败事件 |
-| 2c | 2 | CPU 与 wait 区间长度、缺页瞬时标记 |
+| 2b | 5 | mmap 首读和首写、非法访问、栈增长、ELF 取指及真实日志摘要 |
+| 2c | 5 | CPU 与 wait 区间、缺页标记、截断窗口、空快照、同一时刻的事件顺序 |
 | 3a | 2 | 筛选后保留切入和切出边界，调用类别保留进入与返回 |
 | 3b | 2 | 子进程退出写回早于 wait 返回，脏页写回而干净页不写回 |
 | 3c | 1 | 只采集系统调用后，八个子进程记录完整、覆盖为零 |

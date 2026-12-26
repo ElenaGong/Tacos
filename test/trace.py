@@ -64,6 +64,12 @@ def parse(output, allow_wrap=False):
         seq, ticks, kind, *data = line.split()
         assert int(seq) == n and int(ticks) >= last, line
         last = int(ticks)
+        if kind == "PAGE_FAULT":
+            tid, addr, access, result = data
+            assert access in ("R", "W", "X")
+            assert result in ("MMAP", "ELF", "SWAP", "STACK", "INVALID", "LOAD_FAILED")
+            events.append((kind, int(tid), int(addr), access, result))
+            continue
         assert kind in ("SYS_ENTER", "SYS_EXIT", "SCHED_SWITCH")
         assert len(data) == (2 if kind == "SCHED_SWITCH" else 3)
         events.append((kind, *map(int, data)))
@@ -76,7 +82,7 @@ def check_user(name, events):
     calls = defaultdict(list)
     counts = [0, 0]
     for kind, tid, number, *data in events:
-        if kind == "SCHED_SWITCH":
+        if kind in ("SCHED_SWITCH", "PAGE_FAULT"):
             continue
         value, = data
         if kind == "SYS_ENTER":
@@ -138,7 +144,12 @@ def show_wait_simple(events):
             rows = list(group)
             print(f"  {len(rows)} switches, now running T{rows[-1][2]}")
         else:
-            for kind, tid, nr, value in group:
+            for kind, tid, nr, *values in group:
+                if kind == "PAGE_FAULT":
+                    access, result = values
+                    print(f"  T{tid} {access} {nr:#x} page fault ({result})")
+                    continue
+                value, = values
                 field = "arg0" if kind == "SYS_ENTER" else "return"
                 print(f"  T{tid} {names[nr]} {field}={value}")
 

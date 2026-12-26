@@ -11,7 +11,8 @@ import sys
 HEADER = Path(__file__).resolve().parents[1] / "user/lib/syscall.h"
 SYSCALLS = {int(number): name.lower() for name, number in
             re.findall(r"^#define\s+SYS_(\w+)\s+(\d+)", HEADER.read_text(), re.MULTILINE)}
-FIELD_COUNTS = {"SCHED_SWITCH": 2, "SYS_ENTER": 3, "SYS_EXIT": 3}
+FIELD_COUNTS = {"SCHED_SWITCH": 2, "SYS_ENTER": 3, "SYS_EXIT": 3, "PAGE_FAULT": 4}
+FAULT_RESULTS = {"MMAP", "ELF", "STACK", "SWAP", "INVALID", "LOAD_FAILED"}
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,14 @@ def parse(log):
         if FIELD_COUNTS.get(kind) != len(fields):
             raise ValueError(f"无法识别事件 {row}")
         last_ticks = int(ticks)
-        events.append(Event(expected, last_ticks, kind, tuple(map(int, fields))))
+        if kind == "PAGE_FAULT":
+            tid, addr, access, result = fields
+            if access not in ("R", "W", "X") or result not in FAULT_RESULTS:
+                raise ValueError(f"无法识别缺页事件 {row}")
+            values = (int(tid), int(addr, 0), access, result)
+        else:
+            values = tuple(map(int, fields))
+        events.append(Event(expected, last_ticks, kind, values))
     return dict(capacity=capacity, total=total, retained=retained, lost=lost), events
 
 
@@ -61,11 +69,17 @@ def clock_hz(log, hz):
 def summarize(events, hz):
     pending = {}
     calls = []
+    faults = []
     durations = defaultdict(list)
     nonreturning = Counter()
     unmatched = {"enter": 0, "exit": 0}
 
     for event in events:
+        if event.kind == "PAGE_FAULT":
+            tid, addr, access, result = event.fields
+            faults.append(dict(seq=event.seq, ticks=event.ticks, tid=tid, addr=addr,
+                               access=access, result=result))
+            continue
         if event.kind not in ("SYS_ENTER", "SYS_EXIT"):
             continue
         tid, number, value = event.fields
@@ -97,7 +111,7 @@ def summarize(events, hz):
     stats = {name: dict(count=len(us), avg_us=sum(us) / len(us), max_us=max(us))
              for name, us in durations.items()}
     return dict(counts=Counter(event.kind for event in events), calls=calls, syscalls=stats,
-                nonreturning=nonreturning, unmatched=unmatched)
+                faults=faults, nonreturning=nonreturning, unmatched=unmatched)
 
 
 def show_text(data):
@@ -109,6 +123,11 @@ def show_text(data):
     print(f"未配对  进入 {unmatched['enter']}  返回 {unmatched['exit']}")
     if data["nonreturning"]:
         print("无返回  " + "  ".join(f"{k}={v}" for k, v in data["nonreturning"].items()))
+    if data["faults"]:
+        print("\n缺页处理结果")
+        for fault in data["faults"]:
+            print(f"#{fault['seq']}  T{fault['tid']}  {fault['access']}  "
+                  f"{fault['addr']:#x}  {fault['result']}")
     if not data["syscalls"]:
         print("没有完整的系统调用")
         return
@@ -121,10 +140,60 @@ def show_text(data):
                   f"    耗时 {call['duration_us']:.3f} μs")
 
 
+def timeline(events, data):
+    """Chrome Trace Event JSON. PID 1 groups the CPU, PID 2 groups TacOS threads."""
+    origin = events[0].ticks if events else 0
+    hz = data["hz"]
+
+    def relative(ticks):
+        return (ticks - origin) * 1_000_000 / hz
+
+    tracks = {}
+    spans = []
+    previous = None
+    for event in events:
+        if event.kind != "SCHED_SWITCH":
+            continue
+        # 两次切换之间才能确定 CPU 归属。截断的首尾区间留空。
+        tid, _ = event.fields
+        if previous and previous.fields[1] == tid:
+            tracks[1, 1] = "CPU 0"
+            spans.append(dict(ph="X", cat="cpu", pid=1, tid=1, name=f"T{tid}",
+                              ts=relative(previous.ticks),
+                              dur=(event.ticks - previous.ticks) * 1_000_000 / hz,
+                              args=dict(tid=tid, start_seq=previous.seq, end_seq=event.seq)))
+        previous = event
+
+    for call in data["calls"]:
+        tid = call["tid"]
+        tracks[2, tid] = f"T{tid}"
+        spans.append(dict(ph="X", cat="syscall", pid=2, tid=tid, name=call["name"],
+                          ts=relative(call["start_ticks"]), dur=call["duration_us"], args=call))
+    for fault in data["faults"]:
+        tid = fault["tid"]
+        tracks[2, tid] = f"T{tid}"
+        name = f"PAGE_FAULT {fault['access']} {fault['result']} {fault['addr']:#x}"
+        spans.append(dict(ph="i", s="t", cat="page_fault", pid=2, tid=tid, name=name,
+                          ts=relative(fault["ticks"]), args=fault))
+
+    labels = []
+    for pid, name in [(1, "TacOS CPU"), (2, "TacOS threads")]:
+        if any(group == pid for group, _ in tracks):
+            labels.append(dict(ph="M", name="process_name", pid=pid, tid=pid, ts=0,
+                               args=dict(name=name)))
+    for (pid, tid), name in sorted(tracks.items()):
+        labels.append(dict(ph="M", name="thread_name", pid=pid, tid=tid, ts=0,
+                           args=dict(name=name)))
+    # 时间戳可能相同，按原始事件的序号恢复顺序。
+    spans.sort(key=lambda e: e["args"]["seq" if e["ph"] == "i" else "start_seq"])
+    metadata = {key: data[key] for key in ("hz", "capacity", "total", "retained", "lost")}
+    return dict(traceEvents=labels + spans, metadata=metadata)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--hz", type=int, help="override the OpenSBI timer frequency in Hz")
-    parser.add_argument("--format", choices=["json", "text"], default="json")
+    parser.add_argument("--format", choices=["json", "text", "timeline"], default="json")
     args = parser.parse_args()
     log = sys.stdin.read()
     try:
@@ -135,6 +204,8 @@ def main():
     data = dict(**header, hz=hz, **summarize(events, hz))
     if args.format == "text":
         show_text(data)
+    elif args.format == "timeline":
+        print(json.dumps(timeline(events, data)))
     else:
         print(json.dumps(data, indent=2))
 

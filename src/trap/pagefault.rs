@@ -1,11 +1,13 @@
 use crate::mem::frame::{alloc_frame, free_frame, unpin_frame};
+use crate::mem::mmap::FaultAccess;
+use crate::mem::spt::{PageMeta, PageState};
 use crate::mem::userbuf::{
     __knrl_read_usr_byte_pc, __knrl_read_usr_exit, __knrl_write_usr_byte_pc, __knrl_write_usr_exit,
 };
 use crate::mem::{PTEFlags, PageAlign, PageTable, PhysAddr, PG_SIZE};
-use crate::thread::{current, STACK_LIMIT, STACK_TOP};
-use mem::mmap::FaultAccess;
-// use crate::thread::{self};
+use crate::thread::{current, Thread, STACK_LIMIT, STACK_TOP};
+#[cfg(feature = "trace")]
+use crate::trace::{Event, TRACE};
 use crate::trap::Frame;
 use crate::userproc;
 use alloc::vec::Vec;
@@ -14,20 +16,18 @@ use core::sync::atomic::Ordering;
 use riscv::register::scause::Exception::{self, *};
 use riscv::register::sstatus::{self, SPP};
 
-/// 用户态缺页处理结果
-enum FaultError {
-    InvalidAccess,
-    LoadFailed,
+#[derive(Clone, Copy)]
+pub enum FaultSource {
+    Mmap,
+    Elf,
+    Stack,
+    Swap,
 }
 
-/// 尝试增长栈
-fn try_grow_stack(frame: &Frame, fault: Exception, addr: usize) -> bool {
-    // 检查访问类型
-    if !matches!(fault, LoadPageFault | StorePageFault) {
-        return false;
-    }
-
-    grow_stack(frame.x[2], addr)
+#[derive(Clone, Copy)]
+pub enum FaultError {
+    InvalidAccess,
+    LoadFailed,
 }
 
 pub(crate) fn grow_stack(sp: usize, addr: usize) -> bool {
@@ -103,17 +103,13 @@ pub(crate) fn grow_stack(sp: usize, addr: usize) -> bool {
 }
 
 /// 处理用户态 Page Fault
-fn handle_user_page_fault(frame: &Frame, fault: Exception, addr: usize) -> Result<(), FaultError> {
-    // 判断访问类型
-    let access = match fault {
-        LoadPageFault => FaultAccess::Read,
-        StorePageFault => FaultAccess::Write,
-        InstructionPageFault => FaultAccess::Execute,
-        _ => return Err(FaultError::InvalidAccess),
-    };
-
+fn handle_user_page_fault(
+    thread: &Thread,
+    frame: &Frame,
+    access: FaultAccess,
+    addr: usize,
+) -> Result<FaultSource, FaultError> {
     let page_va = addr.floor();
-    let thread = current();
     let proc = thread.userproc.as_ref().ok_or(FaultError::InvalidAccess)?;
 
     // 查询当前页表
@@ -132,22 +128,27 @@ fn handle_user_page_fault(frame: &Frame, fault: Exception, addr: usize) -> Resul
         }
     }
 
-    // 优先检查 mmap 预留区域
+    // 复用缺页时的 SPT 快照。加载完成后页面状态会变为 Resident。
     if let Some(entry) = proc.find_page(page_va) {
         if !entry.allows(access) {
             return Err(FaultError::InvalidAccess);
         }
 
-        if proc.lazily_load_page(page_va, pt) {
-            return Ok(());
+        if !proc.lazily_load_page(page_va, pt) {
+            return Err(FaultError::LoadFailed);
         }
 
-        return Err(FaultError::LoadFailed);
+        return Ok(match (entry.state, &entry.meta) {
+            (PageState::Swapped { .. }, _) => FaultSource::Swap,
+            (_, PageMeta::Mmap { .. }) => FaultSource::Mmap,
+            (_, PageMeta::Elf { .. }) => FaultSource::Elf,
+            (_, PageMeta::Stack) => FaultSource::Stack,
+        });
     }
 
     // SPT 中不存在，才尝试增长栈
-    if try_grow_stack(frame, fault, addr) {
-        return Ok(());
+    if !matches!(access, FaultAccess::Execute) && grow_stack(frame.x[2], addr) {
+        return Ok(FaultSource::Stack);
     }
 
     // 所有条件均不满足
@@ -198,23 +199,26 @@ pub fn handler(frame: &mut Frame, fault: Exception, addr: usize) {
             }
         }
         SPP::User => {
-            match handle_user_page_fault(frame, fault, addr) {
-                Ok(()) => {
-                    // Page Fault 成功处理
-                    // 保持 frame.sepc 不变
-                    // 返回后重新执行原指令
-                    return;
-                }
-
-                Err(FaultError::InvalidAccess) => {
-                    // 非法地址或权限错误
-                    userproc::exit(-1);
-                }
-
-                Err(FaultError::LoadFailed) => {
-                    // 页面分配或文件加载失败
-                    userproc::exit(-1);
-                }
+            let access = match fault {
+                LoadPageFault => FaultAccess::Read,
+                StorePageFault => FaultAccess::Write,
+                InstructionPageFault => FaultAccess::Execute,
+                _ => userproc::exit(-1),
+            };
+            let thread = current();
+            let result = handle_user_page_fault(&thread, frame, access, addr);
+            #[cfg(feature = "trace")]
+            TRACE.record(Event::PageFault {
+                tid: thread.id(),
+                addr,
+                access,
+                result,
+            });
+            // exit 不会返回，先释放当前线程引用。
+            drop(thread);
+            // 成功时保持 sepc 不变，返回后重新执行原指令。
+            if result.is_err() {
+                userproc::exit(-1);
             }
         }
     }

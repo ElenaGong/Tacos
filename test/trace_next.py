@@ -36,9 +36,13 @@ def build_kernel():
 
 
 @lru_cache(maxsize=None)
-def capture(program):
+def serial_log(program):
     build_kernel()
-    output = runner["run"](program)
+    return runner["run"](program)
+
+
+def capture(program):
+    output = serial_log(program)
     _, header = output.split("TRACE_BEGIN ")
     data, _ = header.split("TRACE_END")
     lines = data.splitlines()
@@ -191,12 +195,26 @@ class Faults(KernelTests):
     def test_first_write(self):
         self.check_mmap("mmap-exit", "W")
 
+    def test_grow_stack(self):
+        rows = self.complete("pt-grow-stack")
+        self.assertTrue(any(r[2] == "PAGE_FAULT" and r[5:] == ["W", "STACK"] for r in rows))
+        self.assertIn(["2", "0"], [r[4:] for r in rows if r[2] == "SYS_ENTER"])
+
     def test_failed_fault(self):
         rows = self.complete("wait-killed")
         child, = [r[5] for r in rows if r[2] == "SYS_EXIT" and r[4] == "3"]
-        self.assertTrue(any(r[2:4] == ["PAGE_FAULT", child] and r[5:] == ["W", "INVALID"]
-                            for r in rows))
-        self.assertIn(["4", "-1"], [r[4:] for r in rows if r[2] == "SYS_EXIT"])
+        fault, = [r for r in rows if r[2:4] == ["PAGE_FAULT", child] and r[5:] == ["W", "INVALID"]]
+        returned, = [r for r in rows if r[2] == "SYS_EXIT" and r[4:] == ["4", "-1"]]
+        self.assertLess(int(fault[0]), int(returned[0]))
+
+    def test_fault_summary(self):
+        data = report(serial_log("mmap-exit"), hz=None)
+        faults = data["faults"]
+        self.assertEqual(data["counts"]["PAGE_FAULT"], len(faults))
+        self.assertTrue(any(f["access"] == "X" and f["result"] == "ELF" for f in faults))
+        mapped, = [f for f in faults if f["result"] == "MMAP"]
+        self.assertEqual((mapped["addr"], mapped["access"]), (PAGE, "W"))
+        self.assertEqual(data["unmatched"], {"enter": 0, "exit": 0})
 
 
 class Timeline(unittest.TestCase):
@@ -217,6 +235,37 @@ class Timeline(unittest.TestCase):
         events = report(text, "--format", "timeline")["traceEvents"]
         marker, = [e for e in events if e["ph"] == "i"]
         self.assertEqual((marker["tid"], marker["ts"], marker["args"]["addr"]), (4, 0, PAGE))
+        self.assertEqual(marker["s"], "t")
+        self.assertEqual((marker["args"]["access"], marker["args"]["result"]), ("W", "MMAP"))
+
+    def test_partial_window(self):
+        log = """TRACE_BEGIN 4 10 4 6
+7 10 SYS_EXIT 3 4 81
+8 15 SCHED_SWITCH 3 4
+9 20 PAGE_FAULT 4 4097 X ELF
+10 25 SYS_ENTER 4 7 3
+TRACE_END
+"""
+        data = report(log, "--format", "timeline")
+        self.assertEqual(data["metadata"]["lost"], 6)
+        self.assertFalse(any(e["ph"] == "X" for e in data["traceEvents"]))
+        marker, = [e for e in data["traceEvents"] if e["ph"] == "i"]
+        self.assertEqual((marker["ts"], marker["args"]["addr"]), (1, 4097))
+
+    def test_empty_timeline(self):
+        data = report("TRACE_BEGIN 2048 0 0 0\nTRACE_END\n", "--format", "timeline")
+        self.assertEqual(data["traceEvents"], [])
+
+    def test_equal_ticks_keep_sequence(self):
+        log = """TRACE_BEGIN 3 3 3 0
+1 50 PAGE_FAULT 4 4097 R ELF
+2 50 SYS_ENTER 4 11 2
+3 50 SYS_EXIT 4 11 0
+TRACE_END
+"""
+        events = report(log, "--format", "timeline")["traceEvents"]
+        self.assertEqual([e["ph"] for e in events if e["ph"] != "M"], ["i", "X"])
+        self.assertEqual(events[-1]["dur"], 0)
 
 
 class Filters(unittest.TestCase):

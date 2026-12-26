@@ -5,8 +5,10 @@ use alloc::collections::VecDeque;
 use core::fmt::{self, Write};
 use core::sync::atomic::{AtomicBool, Ordering};
 
+use crate::mem::mmap::FaultAccess;
 use crate::sbi::timer;
 use crate::sync::{Intr, Lazy, Mutex};
+use crate::trap::pagefault::{FaultError, FaultSource};
 
 pub const DEFAULT_CAPACITY: usize = 2048;
 pub static TRACE: Lazy<Recorder> = Lazy::new(|| Recorder::new(DEFAULT_CAPACITY));
@@ -25,6 +27,12 @@ pub enum Event {
     Switch {
         prev: isize,
         next: isize,
+    },
+    PageFault {
+        tid: isize,
+        addr: usize,
+        access: FaultAccess,
+        result: Result<FaultSource, FaultError>,
     },
 }
 
@@ -122,6 +130,30 @@ impl Snapshot {
                 }
                 Event::Switch { prev, next } => {
                     writeln!(out, "{seq} {ticks} SCHED_SWITCH {prev} {next}")?
+                }
+                Event::PageFault {
+                    tid,
+                    addr,
+                    access,
+                    result,
+                } => {
+                    let access = match access {
+                        FaultAccess::Read => "R",
+                        FaultAccess::Write => "W",
+                        FaultAccess::Execute => "X",
+                    };
+                    let result = match result {
+                        Ok(FaultSource::Mmap) => "MMAP",
+                        Ok(FaultSource::Elf) => "ELF",
+                        Ok(FaultSource::Stack) => "STACK",
+                        Ok(FaultSource::Swap) => "SWAP",
+                        Err(FaultError::InvalidAccess) => "INVALID",
+                        Err(FaultError::LoadFailed) => "LOAD_FAILED",
+                    };
+                    writeln!(
+                        out,
+                        "{seq} {ticks} PAGE_FAULT {tid} {addr} {access} {result}"
+                    )?
                 }
             }
         }
